@@ -1,0 +1,11 @@
+# Base dependencies only. Ultralytics is installed separately with --no-deps.
+numpy==1.26.4
+pillow==10.4.0
+opencv-python-headless==4.10.0.84
+torch==2.3.1
+torchvision==0.18.1
+python-dotenv==1.0.1
+pyyaml==6.0.2
+requests==2.32.3
+psutil==6.1.1
+tqdm==4.67.1
