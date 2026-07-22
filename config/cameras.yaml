@@ -1,0 +1,35 @@
+cameras:
+  - id: couch
+    name: Couch
+    zone: couch
+    type: rtsp
+    url: rtsp://admin:123456@192.168.0.172:554/h264/ch1/sub/av_stream
+    enabled: true
+    frame_skip: 4
+
+  - id: entrance
+    name: Main Entrance
+    zone: entrance
+    type: rtsp
+    url: rtsp://admin:123456@192.168.0.61:554/h264/ch1/sub/av_stream
+    enabled: true
+    frame_skip: 4
+
+  - id: living room
+    name: Living room
+    type: rtsp
+    zone: living room
+    url: rtsp://admin:123456@192.168.0.64:554/h264/ch1/sub/av_stream
+    enabled: true
+    frame_skip: 4 
+ 
+  - id: warehouse
+    name: Warehouse
+    zone: warehouse
+    type: usb
+    device: 0
+    width: 640
+    height: 480
+    fps: 15
+    enabled: true
+    frame_skip: 2
