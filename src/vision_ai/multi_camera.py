@@ -73,6 +73,20 @@ class CameraWorker:
             self._last_consumed_sequence = frame.sequence
             return frame
 
+    def peek_latest(self) -> CameraFrame | None:
+        """Return the most recent frame without marking it as consumed.
+
+        ``get_latest`` uses a single "consumed" cursor intended for one
+        continuous consumer (the monitoring loop). A second on-demand reader
+        (e.g. voice queries) calling ``get_latest`` on the same worker would
+        almost always get ``None``, since the monitoring loop typically
+        consumes each new frame before the on-demand reader asks for one.
+        Use ``peek_latest`` for any reader that just needs "whatever is
+        currently visible" rather than "a frame I haven't seen yet".
+        """
+        with self._lock:
+            return self._latest_frame
+
     def _open(self) -> cv2.VideoCapture:
         if self.config.type == "usb":
             capture = cv2.VideoCapture(
@@ -98,8 +112,15 @@ class CameraWorker:
                     f"Camera {self.config.id} has no RTSP URL."
                 )
 
+            # `fflags;nobuffer|flags;low_delay|max_delay;0` tells FFmpeg's
+            # demuxer to minimize its own internal buffering — without
+            # this, RTSP frames can drift further and further behind real
+            # time the longer the connection stays open, since
+            # `CAP_PROP_BUFFERSIZE` below isn't reliably honored for
+            # network sources the way it is for USB/V4L2 cameras.
             os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
                 f"rtsp_transport;{self.config.rtsp_transport}"
+                "|fflags;nobuffer|flags;low_delay|max_delay;0"
             )
 
             capture = cv2.VideoCapture(
@@ -124,6 +145,7 @@ class CameraWorker:
     def _run(self) -> None:
         retry_delay = 2.0
         received_frames = 0
+        capture_opened_at = 0.0
 
         while not self._stop_event.is_set():
             try:
@@ -134,6 +156,25 @@ class CameraWorker:
                         self.config.zone,
                     )
                     self._capture = self._open()
+                    capture_opened_at = time.monotonic()
+                elif (
+                    self.config.type == "rtsp"
+                    and self.config.rtsp_reconnect_seconds > 0
+                    and time.monotonic() - capture_opened_at
+                    > self.config.rtsp_reconnect_seconds
+                ):
+                    # Proactively cycle the connection to flush any FFmpeg
+                    # internal buffering that has accumulated (see note in
+                    # `_open()`), rather than waiting for a read failure.
+                    LOGGER.info(
+                        "Reconnecting camera=%s zone=%s (periodic RTSP refresh "
+                        "after %ds to avoid frame drift).",
+                        self.config.id,
+                        self.config.zone,
+                        self.config.rtsp_reconnect_seconds,
+                    )
+                    self._release()
+                    continue
 
                 ok, image = self._capture.read()
 

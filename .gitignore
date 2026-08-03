@@ -1,7 +1,6 @@
 .venv/
 .env
 *.env
-.env.example
 __pycache__/
 *.py[cod]
 *.so
@@ -13,8 +12,9 @@ build/
 dist/
 runs/
 artifacts/
-models/*.pt
+*.pt
 models/*.onnx
+models/*.tflite
 models/*_ncnn_model/
 *.log
 .DS_Store

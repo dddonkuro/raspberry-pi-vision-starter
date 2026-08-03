@@ -26,7 +26,21 @@ class YoloDetector:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         LOGGER.info("Loading YOLO model: %s", settings.yolo_model)
-        self.model = YOLO(settings.yolo_model)
+        try:
+            self.model = YOLO(settings.yolo_model)
+        except Exception as exc:
+            # YOLO26n: same generation as the default (YOLO26s), just the
+            # smallest/most-likely-to-load variant if a custom model fails.
+            fallback = "yolo26n.pt"
+            if settings.yolo_model == fallback:
+                raise
+            LOGGER.warning(
+                "Failed to load YOLO model %s (%s). Falling back to %s.",
+                settings.yolo_model,
+                exc,
+                fallback,
+            )
+            self.model = YOLO(fallback)
         self.class_ids = self._resolve_class_ids(settings.yolo_classes)
         LOGGER.info(
             "Loaded model=%s requested_classes=%s resolved_ids=%s",

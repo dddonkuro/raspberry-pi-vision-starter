@@ -27,8 +27,10 @@ uv sync --python 3.11
 
 # Install Ultralytics without dependency resolution. Its required runtime
 # dependencies are deliberately pinned in pyproject.toml.
+# NOTE: must be >=8.4.0 -- YOLO26 model support (default YOLO_MODEL) was
+# introduced in the 8.4.x series and isn't available in older 8.3.x releases.
 uv pip install "lap>=0.5.12,<0.6"
-uv pip install --no-deps "ultralytics==8.3.40"
+uv pip install --no-deps "ultralytics==8.4.104"
 
 echo
 echo "Installed package metadata:"

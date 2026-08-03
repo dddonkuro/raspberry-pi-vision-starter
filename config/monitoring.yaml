@@ -1,0 +1,33 @@
+monitoring:
+  analysis_interval_seconds: 2.0
+  alert_cooldown_seconds: 90
+  # A single analysis cycle is a memoryless snapshot judgment, so one
+  # misread/hallucinated frame used to be enough to trigger an alert.
+  # Require this many CONSECUTIVE cycles to agree on the same unsafe topic
+  # before actually firing, to filter out one-off false positives. Set to 1
+  # to restore immediate-fire-on-first-detection behavior.
+  alert_confirmation_frames: 2
+  snapshot_directory: artifacts/alerts
+  topics:
+    # The spoken alert message normally comes from OpenAI, generated fresh
+    # per event based on what it actually observed. fallback_alert_message
+    # below is only used if the LLM call fails or omits a message.
+    - id: climbing_furniture
+      label: climbing furniture
+      description: A child is climbing, balancing on, or about to jump from a table, couch, chair, or other furniture.
+      fallback_alert_message: Please get down right now. Keep your feet on the floor.
+
+    - id: kitchen_access
+      label: kitchen access
+      description: A child is entering the kitchen, approaching the stove, oven, knives, hot liquids, or another unsafe kitchen area.
+      fallback_alert_message: Stop and leave the kitchen now.
+
+    - id: unsafe_edge
+      label: unsafe edge or height
+      description: A child is on a ledge, stairs, countertop, window, or any elevated surface where a fall could happen.
+      fallback_alert_message: Move away from the edge and come down carefully.
+
+    - id: hazardous_object
+      label: hazardous object
+      description: A child is near sharp objects, cleaning chemicals, cords, glass, or another dangerous household item.
+      fallback_alert_message: Step away from the dangerous object immediately.

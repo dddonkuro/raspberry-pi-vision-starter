@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import threading
 import time
 from pathlib import Path
 
@@ -10,17 +11,28 @@ import cv2
 from .camera import CameraSource
 from .config import Settings
 from .detector import YoloDetector
+from .guardian import ChildSafetyMonitor
 from .logging_config import configure_logging
 from .multi_camera import CameraWorker
 
+try:
+    from .voice import VoiceListener
+    VOICE_AVAILABLE = True
+except ImportError:
+    VOICE_AVAILABLE = False
+
 LOGGER = logging.getLogger(__name__)
+
+
+def _primary_camera(settings: Settings):
+    return settings.cameras[0]
 
 
 def camera_test(settings: Settings) -> None:
     destination = Path("artifacts/camera-test.jpg")
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    with CameraSource(settings) as camera:
+    with CameraSource(_primary_camera(settings)) as camera:
         frame = camera.read()
 
     if not cv2.imwrite(str(destination), frame):
@@ -35,13 +47,6 @@ def run_multi_camera_tracking(settings: Settings) -> None:
         config.id: CameraWorker(config)
         for config in settings.cameras
     }
-
-    # Each detector has independent ByteTrack state.
-    detectors = {
-        config.id: YoloDetector(settings)
-        for config in settings.cameras
-    }
-
     processed_counts = {
         config.id: 0
         for config in settings.cameras
@@ -49,6 +54,9 @@ def run_multi_camera_tracking(settings: Settings) -> None:
 
     for worker in workers.values():
         worker.start()
+
+    # Each detector has independent ByteTrack state.
+    detectors: dict[str, YoloDetector] = {}
 
     LOGGER.info(
         "Started multi-camera tracking for %d cameras",
@@ -66,7 +74,11 @@ def run_multi_camera_tracking(settings: Settings) -> None:
 
                 processed_any = True
 
-                detector = detectors[camera_id]
+                detector = detectors.get(camera_id)
+                if detector is None:
+                    detector = YoloDetector(settings)
+                    detectors[camera_id] = detector
+
                 _, detections = detector.track(frame.image)
 
                 processed_counts[camera_id] += 1
@@ -110,7 +122,7 @@ def run_stream(settings: Settings, tracking: bool) -> None:
     LOGGER.info("Starting %s. Press Ctrl+C to stop.", mode)
 
     try:
-        with CameraSource(settings) as camera:
+        with CameraSource(_primary_camera(settings)) as camera:
             for frame in camera.frames():
                 _, detections = (
                     detector.track(frame.image)
@@ -142,6 +154,86 @@ def export_ncnn(settings: Settings) -> None:
     print(f"NCNN model exported to: {output}")
 
 
+def check_audio_devices() -> None:
+    """List and diagnose audio devices."""
+    if VOICE_AVAILABLE:
+        from .voice import list_audio_devices
+        list_audio_devices()
+    else:
+        print("Voice module not available. Install PortAudio first:")
+        print("  sudo apt install portaudio19-dev")
+        print("  uv sync")
+
+
+def test_wake_word(settings: Settings) -> None:
+    """Live-test the configured openWakeWord model against the microphone."""
+    if not VOICE_AVAILABLE:
+        raise RuntimeError(
+            "Voice features require PortAudio. Install it with: sudo apt install portaudio19-dev"
+        )
+
+    from .voice import run_wake_word_test
+    run_wake_word_test(settings)
+
+
+def run_child_monitor(settings: Settings) -> None:
+    ChildSafetyMonitor(settings).run()
+
+
+def run_voice_monitor(settings: Settings) -> None:
+    if not VOICE_AVAILABLE:
+        raise RuntimeError(
+            "Voice features require PortAudio. Install it with: sudo apt install portaudio19-dev"
+        )
+
+    monitor = ChildSafetyMonitor(settings)
+    # Same RealtimeVoiceAgent instance the alert dispatcher speaks through --
+    # it already knows about monitor.workers/activity_logger for tool calls.
+    agent = monitor.speaker
+
+    def _on_wake_word() -> None:
+        try:
+            agent.run_conversation(mic_sample_rate=voice_listener.sample_rate)
+        except Exception as exc:
+            LOGGER.error("Realtime conversation failed: %s", exc)
+
+    voice_listener = VoiceListener(settings, on_wake_word=_on_wake_word)
+
+    # Let the safety-alert dispatcher pause wake-word detection while it
+    # speaks an alert, so the microphone doesn't pick up the alert's own
+    # audio as a fake wake word.
+    monitor.dispatcher.voice_listener = voice_listener
+
+    # Start camera/vision monitoring immediately and independently of voice
+    # control. Voice-listener startup does synchronous mic detection and
+    # sample-rate probing (can take a few seconds) and can fail entirely
+    # (e.g. no microphone attached) — neither should delay or block the
+    # safety-monitoring flow, which is this command's primary purpose.
+    monitor_thread = threading.Thread(target=monitor.run, daemon=True)
+    monitor_thread.start()
+
+    try:
+        voice_listener.start()
+        LOGGER.info("Voice monitor started. Listening for wake words...")
+    except Exception as exc:
+        LOGGER.error(
+            "Voice control failed to start (%s). Continuing with camera "
+            "monitoring only; wake-word control is unavailable this run.",
+            exc,
+        )
+
+    try:
+        # Not gated on voice_listener.is_running: if voice control failed to
+        # start above, this keeps the process (and camera-only monitoring on
+        # its daemon thread) alive instead of returning immediately.
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        LOGGER.info("Stopping voice monitor.")
+    finally:
+        voice_listener.stop()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Raspberry Pi USB/RTSP vision starter"
@@ -151,6 +243,24 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("detect", help="Run YOLO detection")
     subparsers.add_parser("track", help="Run YOLO with ByteTrack")
     subparsers.add_parser("export-ncnn", help="Export YOLO model to NCNN")
+    subparsers.add_parser(
+        "audio-devices",
+        help="List and diagnose available audio input/output devices",
+    )
+    if VOICE_AVAILABLE:
+        subparsers.add_parser(
+            "wake-word-test",
+            help="Live-test the configured WAKE_WORD_MODEL against the microphone",
+        )
+    subparsers.add_parser(
+        "monitor",
+        help="Monitor the home for unsafe child behavior and trigger alerts",
+    )
+    if VOICE_AVAILABLE:
+        subparsers.add_parser(
+            "voice-monitor",
+            help="Run monitor with voice control for queries and conversations",
+        )
     subparsers.add_parser(
     	"multi-track",
     	help="Track objects across multiple cameras",
@@ -171,6 +281,14 @@ def main() -> None:
         run_stream(settings, tracking=True)
     elif args.command == "multi-track":
         run_multi_camera_tracking(settings)
+    elif args.command == "monitor":
+        run_child_monitor(settings)
+    elif args.command == "voice-monitor":
+        run_voice_monitor(settings)
+    elif args.command == "audio-devices":
+        check_audio_devices()
+    elif args.command == "wake-word-test":
+        test_wake_word(settings)
     elif args.command == "export-ncnn":
         export_ncnn(settings)
     else:

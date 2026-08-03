@@ -1,7 +1,7 @@
 [project]
-name = "raspberry-pi-vision-starter"
+name = "smart-home-child-monitoring-system"
 version = "0.1.0"
-description = "Reusable Raspberry Pi 4 Linux ARM64 starter for USB/RTSP vision, YOLO, and tracking"
+description = "OpenAI-assisted smart home child safety monitoring with camera analysis, alerts, and voice prompts"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 license = { text = "MIT" }
@@ -25,12 +25,17 @@ dependencies = [
   "seaborn>=0.13,<0.14",
   "py-cpuinfo>=9,<10",
   "ultralytics-thop>=2,<3",
-  "ultralytics",
+  "ultralytics>=8.4.0",  # 8.4.x+ required for YOLO26 model support
   "lap>=0.5.12,<0.6",
+  "openai[realtime]>=1.109,<2",  # >=1.109 for client.realtime.connect() (gpt-realtime)
+  "sounddevice>=0.4.6",
+  "openwakeword>=0.6,<0.7",
+  "onnxruntime>=1.17,<2",
 ]
 
 [project.scripts]
 vision-ai = "vision_ai.cli:main"
+child-monitor = "vision_ai.cli:main"
 
 [build-system]
 requires = ["hatchling"]
