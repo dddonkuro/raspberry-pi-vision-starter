@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import threading
 import time
@@ -176,6 +177,96 @@ def test_wake_word(settings: Settings) -> None:
     run_wake_word_test(settings)
 
 
+def _require_google_oauth_config(settings: Settings, command: str) -> None:
+    if not (settings.google_client_id and settings.google_client_secret and settings.token_encryption_key):
+        raise RuntimeError(
+            "GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and TOKEN_ENCRYPTION_KEY must all be "
+            f"set in .env before running {command}."
+        )
+
+
+async def _run_oauth_device_flow(
+    settings: Settings, *, provider_key: str, scope: str, device_code_url: str, token_url: str, label: str
+) -> None:
+    """Shared device-authorization-grant (RFC 8628) setup flow, used by
+    both calendar-auth and email-auth -- they differ only in which
+    provider/scope/endpoint they target, not in the flow itself. Device
+    flow, not a browser-redirect flow: this runs headless, so the user
+    visits a URL on any other device and types in a short code rather than
+    the Pi needing to receive a redirect.
+    """
+    import httpx
+
+    from .integrations.oauth import (
+        DeviceFlowDenied,
+        DeviceFlowPending,
+        TokenStore,
+        poll_device_token,
+        request_device_code,
+    )
+
+    assistant_dir = Path(settings.monitoring.event_log_directory).parent / "assistant"
+    token_store = TokenStore(assistant_dir, settings.token_encryption_key.encode("utf-8"))
+
+    async with httpx.AsyncClient() as client:
+        auth = await request_device_code(client, device_code_url, settings.google_client_id, scope)
+        print(f"1. Go to: {auth.verification_url}")
+        print(f"2. Enter this code: {auth.user_code}")
+        print("Waiting for you to finish there...")
+
+        deadline = time.monotonic() + auth.expires_in_s
+        interval = auth.interval_s
+        while time.monotonic() < deadline:
+            await asyncio.sleep(interval)
+            try:
+                body = await poll_device_token(
+                    client, token_url, settings.google_client_id,
+                    settings.google_client_secret, auth.device_code,
+                )
+            except DeviceFlowPending as exc:
+                if str(exc) == "slow_down":
+                    interval += 5
+                continue
+            except DeviceFlowDenied as exc:
+                raise RuntimeError(f"{label} authorization failed: {exc}") from exc
+
+            token_store.save(
+                provider=provider_key, account=None, scopes=scope,
+                access_token=body["access_token"], refresh_token=body["refresh_token"],
+                expires_in_s=float(body.get("expires_in", 3600)),
+            )
+            print(f"{label} authorized successfully.")
+            return
+
+        raise RuntimeError("Device authorization timed out before you completed it. Try again.")
+
+
+def calendar_auth(settings: Settings) -> None:
+    """One-time interactive OAuth device-flow setup for Google Calendar (INT-005)."""
+    _require_google_oauth_config(settings, "calendar-auth")
+    from .integrations.google_calendar import DEVICE_CODE_URL, PROVIDER_KEY, SCOPE, TOKEN_URL
+
+    asyncio.run(_run_oauth_device_flow(
+        settings, provider_key=PROVIDER_KEY, scope=SCOPE,
+        device_code_url=DEVICE_CODE_URL, token_url=TOKEN_URL, label="Google Calendar",
+    ))
+
+
+def email_auth(settings: Settings) -> None:
+    """One-time interactive OAuth device-flow setup for Gmail (INT-005).
+    Uses the same GOOGLE_CLIENT_ID/SECRET as calendar-auth, but is its own
+    authorization grant (own scope, own stored token) -- see
+    integrations/gmail.py's module docstring for why.
+    """
+    _require_google_oauth_config(settings, "email-auth")
+    from .integrations.gmail import DEVICE_CODE_URL, PROVIDER_KEY, SCOPE, TOKEN_URL
+
+    asyncio.run(_run_oauth_device_flow(
+        settings, provider_key=PROVIDER_KEY, scope=SCOPE,
+        device_code_url=DEVICE_CODE_URL, token_url=TOKEN_URL, label="Gmail",
+    ))
+
+
 def run_child_monitor(settings: Settings) -> None:
     ChildSafetyMonitor(settings).run()
 
@@ -265,6 +356,14 @@ def build_parser() -> argparse.ArgumentParser:
     	"multi-track",
     	help="Track objects across multiple cameras",
     )
+    subparsers.add_parser(
+        "calendar-auth",
+        help="One-time Google Calendar authorization (device-code flow)",
+    )
+    subparsers.add_parser(
+        "email-auth",
+        help="One-time Gmail authorization (device-code flow)",
+    )
     return parser
 
 
@@ -291,6 +390,10 @@ def main() -> None:
         test_wake_word(settings)
     elif args.command == "export-ncnn":
         export_ncnn(settings)
+    elif args.command == "calendar-auth":
+        calendar_auth(settings)
+    elif args.command == "email-auth":
+        email_auth(settings)
     else:
         raise RuntimeError(f"Unhandled command: {args.command}")
 

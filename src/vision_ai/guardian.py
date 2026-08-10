@@ -14,7 +14,11 @@ import cv2
 import numpy as np
 import requests
 
+from .agent.composition import build_agent_runtime
+from .ambient.composition import build_ambient_layer
 from .audio_providers import chat_temperature_kwargs, get_openai_client
+from .automation.composition import build_automation_layer
+from .memory.composition import build_memory_layer
 from .config import MonitoringSettings, MonitoringTopic, Settings
 from .detector import Detection, YoloDetector
 from .event_store import EventStore
@@ -24,6 +28,8 @@ from .realtime_agent import RealtimeVoiceAgent
 from .vision_providers import VisionProvider, create_vision_provider
 
 if TYPE_CHECKING:
+    from .ambient.models import AmbientEvent
+    from .reminders.store import Reminder
     from .voice import VoiceListener
 
 
@@ -415,18 +421,43 @@ class SafetyActionDispatcher:
         response. Pauses wake-word detection for the duration so the mic
         doesn't pick up the alert's own audio as a fake wake word.
         """
-        listener = self.voice_listener
+        _speak_with_listener_paused(self.speaker, self.voice_listener, message)
 
-        def _run() -> None:
+
+def _speak_with_listener_paused(
+    speaker: "Speaker", listener: "VoiceListener | None", message: str
+) -> None:
+    """Speak *message* on its own daemon thread so the caller never blocks
+    waiting for playback, pausing wake-word detection for the duration so
+    the mic doesn't pick up the speech as a fake wake word. Shared by
+    ``SafetyActionDispatcher`` (alerts), reminder-fired announcements, and
+    ambient proactive notifications -- three call sites needing the exact
+    same non-blocking-speak-with-listener-pause behavior was the point
+    (Rule of Three) this stopped being three copies of the same ten lines.
+    """
+    def _run() -> None:
+        if listener is not None:
+            listener.set_paused(True)
+        try:
+            speaker.speak(message)
+        finally:
             if listener is not None:
-                listener.set_paused(True)
-            try:
-                self.speaker.speak(message)
-            finally:
-                if listener is not None:
-                    listener.set_paused(False)
+                listener.set_paused(False)
 
-        threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=_run, daemon=True).start()
+
+
+_AMBIENT_EVENT_PHRASES = {
+    "PERSON_ENTERED_ZONE": "Someone entered the {zone}.",
+    "PERSON_LEFT_ZONE": "Someone left the {zone}.",
+    "VEHICLE_ARRIVED": "A vehicle arrived at the {zone}.",
+    "PACKAGE_DELIVERED": "A package was delivered at the {zone}.",
+}
+
+
+def _describe_ambient_event(event: "AmbientEvent") -> str:
+    template = _AMBIENT_EVENT_PHRASES.get(event.event_type, "Something happened at the {zone}.")
+    return template.format(zone=event.zone or "monitored area")
 
 
 def _encode_image(image: np.ndarray) -> str:
@@ -450,15 +481,68 @@ class ChildSafetyMonitor:
         # active) the realtime voice agent -- see ``SafetyActionDispatcher``
         # and cli.py's run_voice_monitor.
         self.playback_lock = threading.Lock()
+        # Tool-calling agent runtime (TDD §3/§7): one registry/executor/audit
+        # trail shared by every tool call the voice agent makes, regardless
+        # of which specific tool is invoked. Also owns reminder persistence
+        # and scheduling (REM-001..005) -- see agent/composition.py.
+        agent_components = build_agent_runtime(settings, get_openai_client(settings), camera_workers=self.workers)
+        self.agent_runtime = agent_components.agent_runtime
+        self.reminder_scheduler = agent_components.reminder_scheduler
+        self._vision_context = agent_components.vision_context
+        self._automation_context = agent_components.automation_context
         self.speaker = RealtimeVoiceAgent(
             settings,
             camera_workers=self.workers,
             activity_logger=self.activity_logger,
             playback_lock=self.playback_lock,
+            agent_runtime=self.agent_runtime,
         )
         self.dispatcher = SafetyActionDispatcher(
             settings.monitoring, self.speaker, playback_lock=self.playback_lock
         )
+        # ``self.speaker`` (the only thing that can announce a fired
+        # reminder aloud) doesn't exist until just above, so this is wired
+        # after construction rather than passed into build_agent_runtime --
+        # same "set by the caller" pattern SafetyActionDispatcher.voice_listener
+        # already uses (see cli.py's run_voice_monitor). Starting the
+        # scheduler here (not in build_agent_runtime) means any reminder
+        # overdue from before this process started fires with a working
+        # on_fire handler already attached, not silently into a no-op.
+        self.reminder_scheduler.on_fire = self._speak_reminder
+        self.reminder_scheduler.start()
+        # Ambient event layer (SRS §7): a second, independent per-camera
+        # tracking pass (see perception/adapter.py's module docstring for
+        # why it can't reuse this class's own detector) that turns raw
+        # tracked detections into semantic events, on the same asyncio loop
+        # the tool-calling agent already runs on. Wired the same
+        # after-construction way as reminder_scheduler.on_fire, for the
+        # same reason -- self.speaker doesn't exist until just above.
+        assistant_dir = Path(settings.monitoring.event_log_directory).parent / "assistant"
+        self.ambient = build_ambient_layer(settings, self.workers, self.agent_runtime, assistant_dir)
+        self.ambient.on_notify = self._speak_ambient_notification
+        # Visual memory (MEM-004, Phase 7): a second, independent subscriber
+        # to the same ambient event bus, persisting queryable observations
+        # for the vision.search_memory/recent_events tools. Needs
+        # self.ambient's event_bus, so it's built here, after -- and the
+        # vision.* tools registered earlier (inside build_agent_runtime)
+        # get their store/processor references only now, for the same
+        # "doesn't exist yet at registration time" reason on_notify/on_fire
+        # are wired late (see tools/vision.py's VisionMemoryContext).
+        self.memory = build_memory_layer(settings, self.workers, self.ambient, self.agent_runtime, assistant_dir)
+        self._vision_context.event_processor = self.ambient.event_processor
+        self._vision_context.ambient_store = self.ambient.event_store
+        self._vision_context.visual_store = self.memory.store
+        # Automation engine (Phase 8): a fourth consumer of the ambient
+        # event bus (AmbientEventStore/ProactivePolicy from Phase 6,
+        # VisualMemoryRecorder from Phase 7, this), plus its own cron
+        # scheduler for schedule-triggered rules. start() re-arms
+        # persisted schedule rules immediately, matching
+        # reminder_scheduler.start()'s precedent above -- unlike
+        # self.ambient.start(), there's nothing camera-related to wait for.
+        self.automation = build_automation_layer(settings, self.ambient, self.agent_runtime, assistant_dir)
+        self._automation_context.store = self.automation.store
+        self._automation_context.engine = self.automation.engine
+        self.automation.start()
         self._last_analysis_at: dict[str, float] = {
             config.id: 0.0 for config in settings.cameras
         }
@@ -467,11 +551,24 @@ class ChildSafetyMonitor:
         self._alert_retention_days = settings.monitoring.alert_retention_days
         self._last_snapshot_prune_at = 0.0
 
+    def _speak_reminder(self, reminder: "Reminder") -> None:
+        """Speak a due reminder aloud (see ``_speak_with_listener_paused``)."""
+        _speak_with_listener_paused(self.speaker, self.dispatcher.voice_listener, f"Reminder: {reminder.title}")
+
+    def _speak_ambient_notification(self, event: "AmbientEvent") -> None:
+        """Speak a proactively-surfaced ambient event (AMB-006) aloud.
+        Called from the agent runtime's event loop thread (via
+        ``ambient.composition.AmbientComponents.on_notify``), same as
+        ``_speak_reminder`` -- see ``_speak_with_listener_paused``.
+        """
+        _speak_with_listener_paused(self.speaker, self.dispatcher.voice_listener, _describe_ambient_event(event))
+
     def run(self) -> None:
         self._snapshot_directory.mkdir(parents=True, exist_ok=True)
 
         for worker in self.workers.values():
             worker.start()
+        self.ambient.start()
 
         LOGGER.info(
             "Started child-safety monitoring for %d cameras",

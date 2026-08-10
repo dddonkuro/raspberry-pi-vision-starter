@@ -19,10 +19,17 @@ Two entry points:
     spoken replies until the user goes quiet for
     ``REALTIME_IDLE_TIMEOUT_SECONDS`` (via the session's own
     ``idle_timeout_ms`` turn-detection setting) or says goodbye.
-    Function/tool calling lets the model look at a camera
-    (``describe_camera``), pull today's activity log
-    (``get_daily_summary``), or search the web (``web_search``)
-    mid-conversation.
+    Function/tool calling lets the model pull today's activity log
+    (``get_daily_summary``) -- still hardcoded here, since it reads the
+    child-safety-specific ``EventStore`` and has no VIS-*/MEM-* requirement
+    asking for it to move -- plus anything registered in the shared tool
+    registry (``web.search``, ``reminder.*``, ``vision.*``, ...), announced
+    and dispatched generically via ``_tool_definitions()``/``_execute_tool()``
+    (TOOL-008; see agent/composition.py for what's actually registered).
+    ``describe_camera`` was this module's other hardcoded special case
+    through Phase 6; Phase 7 migrated it into the registry as
+    ``vision.describe_scene`` (VIS-003), so it now reaches the model
+    through the same generic path as every other tool.
 """
 from __future__ import annotations
 
@@ -31,7 +38,9 @@ import json
 import logging
 import queue
 import threading
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -45,10 +54,12 @@ except (ImportError, OSError):
 from .audio_providers import get_openai_client
 from .event_store import EventStore
 from .multi_camera import CameraWorker
-from .vision_providers import create_vision_provider
+from .security.authorization import Origin, Principal
+from .tools.base import ErrorCode
 from .voice import _resample_pcm16, _resolve_output_device, _suppress_alsa_warnings
 
 if TYPE_CHECKING:
+    from .agent.runtime import AgentRuntime
     from .config import Settings
 
 LOGGER = logging.getLogger(__name__)
@@ -64,12 +75,68 @@ _GOODBYE_PHRASES = (
     "stop listening", "never mind", "nothing else", "that is all",
 )
 
+# No multi-user concept exists yet, so every voice tool call uses one fixed
+# principal with this scope set -- named at module level (rather than
+# inline in __init__) so it's directly testable without constructing a
+# full RealtimeVoiceAgent (which requires PortAudio + a real API key).
+# Extend this set as new tool categories are added; a tool's own
+# `permissions` (ToolMetadata) is what actually gates it per-call --
+# this is just what the voice surface, specifically, grants.
+VOICE_PRINCIPAL_SCOPES = frozenset({
+    "web.read", "reminder.read", "reminder.write",
+    "calendar.read", "calendar.write",
+    "email.read", "email.write", "email.send",
+    "files.read", "documents.write",
+    "vision.read",
+    "automation.read", "automation.write",
+})
+
 SYSTEM_INSTRUCTIONS = """
 You are the voice assistant for a smart home child-safety monitoring
 system. You can look at a live description of any configured camera/zone
-(describe_camera tool), review today's activity log (get_daily_summary),
-or search the web for anything not already known (web_search). Keep spoken
-replies short, natural, and conversational -- this is a spoken
+(vision.describe_scene), check what's currently present in a zone or
+being tracked (vision.current_scene/vision.detected_objects), search past
+visual activity (vision.search_memory) or recent vision events
+(vision.recent_events) -- always prefer these over guessing when asked
+about who/what was seen earlier -- review today's activity log
+(get_daily_summary), search the web for anything not already known
+(web_search), manage reminders (reminder.create/list/update/cancel),
+manage the calendar (calendar.list_events/find_events/check_availability/
+create_event/update_event/cancel_event), handle email
+(email.search/read/draft/send), and read or create files in the user's
+approved folders (files.list/files.read,
+documents.create_word/create_powerpoint/create_pdf). You can also set up
+automations (automation.create_rule/list_rules/delete_rule) that
+automatically run an existing tool when an ambient event happens (e.g.
+someone arrives) or on a schedule (a cron expression) -- only tools that
+never need confirmation can be used this way, since nobody is there to
+confirm it when it fires unattended; explain that limitation if asked to
+automate something like sending an email or creating a calendar event.
+When a tool needs a time you weren't given as an absolute date, work it out
+yourself from the current date/time below before calling it -- these tools
+expect an exact timestamp, not phrases like "in 30 minutes".
+
+To summarize a document or answer a question about one, call files.read
+(it may take more than one call for a long file -- keep calling it with the
+given offset until there's no more to read), then answer from what it
+returned yourself; there is no separate summarize tool.
+
+Email always goes through a draft first: email.draft creates it (this does
+not send anything), and only email.send actually sends it -- always create
+the draft, tell the user what it says, and let them explicitly ask you to
+send it. Never call email.send right after email.draft without the user
+having said something affirmative about that specific draft in between.
+
+Creating, changing, or cancelling a calendar event, and sending an email,
+always ask for your confirmation first: the tool call will come back with a
+message describing exactly what it's about to do instead of doing it. Read
+that message to the user verbatim (or close to it) and ask them to
+confirm. If they agree, call confirm_action with the token from that
+result; if they decline or change their mind, call cancel_action with the
+same token. Never call confirm_action unless the user has just said
+something affirmative about that specific pending action.
+
+Keep spoken replies short, natural, and conversational -- this is a spoken
 conversation, not a written report.
 """.strip()
 
@@ -81,6 +148,18 @@ def _language_directive(language: str) -> str:
     # so this must be restated in every instructions payload sent to the
     # model, not just once at session setup.
     return f"Always speak and respond in {language}, regardless of what language you hear."
+
+
+def _time_directive(local_timezone: str) -> str:
+    # Without this, the model has no anchor for "now" and can't resolve
+    # relative reminder phrases ("in 30 minutes", "tomorrow at 5pm") into
+    # the absolute ISO-8601 timestamps reminder tools require (DATA-005) --
+    # recomputed per call (not a module constant) since "now" changes.
+    now = datetime.now(ZoneInfo(local_timezone))
+    return (
+        f"The current date and time is {now.strftime('%A, %B %d, %Y, %H:%M')} "
+        f"({local_timezone}), ISO-8601: {now.isoformat()}."
+    )
 
 
 def _is_goodbye(text: str) -> bool:
@@ -188,6 +267,7 @@ class RealtimeVoiceAgent:
         camera_workers: "dict[str, CameraWorker] | None" = None,
         activity_logger: "EventStore | None" = None,
         playback_lock: "threading.Lock | None" = None,
+        agent_runtime: "AgentRuntime | None" = None,
     ) -> None:
         if not settings.openai_api_key:
             raise RuntimeError("OPENAI_API_KEY is required for the realtime voice agent.")
@@ -200,6 +280,20 @@ class RealtimeVoiceAgent:
         self._client = get_openai_client(settings)
         self.camera_workers = camera_workers or {}
         self.activity_logger = activity_logger
+        # Tool calls this agent makes (currently just web_search) go through
+        # the shared ToolRegistry/ToolExecutor via this bridge instead of a
+        # method on this class -- see agent/runtime.py. No multi-user
+        # concept exists yet, so every call uses the same local principal;
+        # this is revisited once Phase 3+ needs real per-user scopes.
+        self._agent_runtime = agent_runtime
+        self._principal = Principal(
+            user_id="local_user", scopes=VOICE_PRINCIPAL_SCOPES, origin=Origin.USER_INTERACTIVE
+        )
+        # Rebuilt by _tool_definitions() each session: maps the
+        # Realtime-safe function name announced to the model (dots aren't
+        # allowed in Realtime function names) back to the real, dotted
+        # registry name _execute_tool needs to invoke.
+        self._tool_name_map: dict[str, str] = {}
         # Only used to serialize `speak()` calls (proactive alerts and the
         # conversation greeting) against each other. `run_conversation()`
         # deliberately does NOT hold this for its whole duration -- a
@@ -207,7 +301,6 @@ class RealtimeVoiceAgent:
         # chat, so overlapping audio in that rare case is an accepted
         # trade-off over a delayed safety alert.
         self.playback_lock = playback_lock or threading.Lock()
-        self._vision_provider = None
 
     # ------------------------------------------------------------------
     # Tools
@@ -235,76 +328,56 @@ class RealtimeVoiceAgent:
             },
             {
                 "type": "function",
-                "name": "web_search",
+                "name": "confirm_action",
                 "description": (
-                    "Search the web for up-to-date information (news, "
-                    "weather, current events) not known from training data."
+                    "Confirm and actually run a pending action (e.g. creating/"
+                    "changing/cancelling a calendar event) that a previous tool "
+                    "call said needs confirmation. Only call this after the user "
+                    "has clearly agreed to that specific action."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {"type": "string", "description": "The search query."}
+                        "token": {
+                            "type": "string",
+                            "description": "The token from the pending action's result.",
+                        }
                     },
-                    "required": ["query"],
+                    "required": ["token"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "cancel_action",
+                "description": "Discard a pending action the user declined or changed their mind about.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "token": {
+                            "type": "string",
+                            "description": "The token from the pending action's result.",
+                        }
+                    },
+                    "required": ["token"],
                 },
             },
         ]
 
-        camera_ids = [worker.config.id for worker in self.camera_workers.values()]
-        if camera_ids:
-            tools.insert(
-                0,
-                {
-                    "type": "function",
-                    "name": "describe_camera",
-                    "description": (
-                        "Get a live description of what a specific camera/zone "
-                        "currently sees."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "camera_id": {
-                                "type": "string",
-                                "enum": camera_ids,
-                                "description": "Which camera or zone to look at.",
-                            }
-                        },
-                        "required": ["camera_id"],
-                    },
-                },
-            )
+        # Every tool in the shared ToolRegistry that this principal's scopes
+        # permit is announced automatically (TOOL-008) -- adding a new
+        # scoped tool (e.g. reminder.*) needs no changes here or in
+        # _execute_tool. The Realtime API rejects dots in function names, so
+        # registry names ("reminder.create") are mangled to Realtime-safe
+        # ones ("reminder_create") and mapped back on dispatch.
+        self._tool_name_map = {}
+        if self._agent_runtime is not None:
+            for schema in self._agent_runtime.registry.schemas_for(self._principal):
+                real_name = schema["name"]
+                safe_name = real_name.replace(".", "_")
+                self._tool_name_map[safe_name] = real_name
+                tools.append({**schema, "name": safe_name})
+
         return tools
-
-    def _describe_camera(self, camera_id: str) -> str:
-        worker = self.camera_workers.get(camera_id)
-        if worker is None:
-            for candidate in self.camera_workers.values():
-                if camera_id.lower() in (candidate.config.id.lower(), candidate.config.zone.lower()):
-                    worker = candidate
-                    break
-
-        if worker is None:
-            return f"No camera or zone named '{camera_id}' is configured."
-
-        frame = worker.get_latest()
-        if frame is None:
-            return f"Camera '{camera_id}' has no frame available right now."
-
-        if self._vision_provider is None:
-            try:
-                self._vision_provider = create_vision_provider(self.settings)
-            except Exception as exc:
-                LOGGER.warning("Vision provider unavailable: %s", exc)
-                return "Scene description is currently unavailable."
-
-        description = self._vision_provider.describe(
-            frame.image,
-            "Describe exactly what is happening in this home-monitoring camera "
-            "image in one or two sentences, focusing on people, their actions, "
-            "and safety-relevant context.",
-        )
-        return description or "Could not get a description of that camera right now."
 
     def _get_daily_summary(self) -> str:
         if self.activity_logger is None:
@@ -331,28 +404,61 @@ class RealtimeVoiceAgent:
             lines.append("No notable safety events today.")
         return "\n".join(lines)
 
+    def _invoke_registered_tool(self, real_name: str, arguments: dict[str, Any]) -> str:
+        # The one bridge every registry tool call passes through, regardless
+        # of which specific tool: validated, authorized, executed, and
+        # audited by ToolExecutor.invoke via AgentRuntime.invoke_sync
+        # (TDD §3) -- nothing here is tool-specific.
+        if self._agent_runtime is None:
+            LOGGER.warning("Tool '%s' called with no agent_runtime configured.", real_name)
+            return "That's currently unavailable."
+        result = self._agent_runtime.invoke_sync(real_name, arguments, self._principal)
+        if result.error_code == ErrorCode.PENDING_CONFIRMATION:
+            # The function_call_output the Realtime API expects is plain
+            # text -- result.metadata["token"] would otherwise be silently
+            # dropped here, making confirm_action/cancel_action impossible
+            # to call (there'd be nothing for the model to pass as `token`).
+            token = result.metadata.get("token", "")
+            return f"{result.message} [confirmation_token: {token}]"
+        if result.success:
+            return result.message or "Done."
+        return result.message or result.error or "That request failed."
+
     def _web_search(self, query: str) -> str:
-        if not self.settings.enable_web_search:
-            return "Web search is disabled."
-        try:
-            response = self._client.responses.create(
-                model=self.settings.openai_chat_model,
-                input=query,
-                tools=[{"type": "web_search"}],
-            )
-            return response.output_text or "No results found."
-        except Exception as exc:
-            LOGGER.warning("Web search failed: %s", exc)
-            return "Web search failed."
+        # Thin, name-stable wrapper over the generic path above -- kept as
+        # its own method mainly so tests can exercise WEB-001's migration
+        # in isolation (see tests/test_web_search_characterisation.py); the
+        # live dispatch in _execute_tool below reaches the same code path
+        # generically, via the name map, for every registered tool.
+        return self._invoke_registered_tool("web.search", {"query": query})
+
+    def _confirm_action(self, token: str) -> str:
+        if self._agent_runtime is None:
+            return "That's currently unavailable."
+        result = self._agent_runtime.redeem_sync(token, self._principal)
+        if result.success:
+            return result.message or "Done."
+        return result.message or result.error or "That confirmation is no longer valid."
+
+    def _cancel_action(self, token: str) -> str:
+        if self._agent_runtime is None:
+            return "That's currently unavailable."
+        result = self._agent_runtime.decline_sync(token, self._principal)
+        if result.success:
+            return result.message or "Cancelled."
+        return result.message or result.error or "That confirmation is no longer valid."
 
     def _execute_tool(self, name: str, arguments: dict[str, Any]) -> str:
         try:
-            if name == "describe_camera":
-                return self._describe_camera(str(arguments.get("camera_id", "")))
             if name == "get_daily_summary":
                 return self._get_daily_summary()
-            if name == "web_search":
-                return self._web_search(str(arguments.get("query", "")))
+            if name == "confirm_action":
+                return self._confirm_action(str(arguments.get("token", "")))
+            if name == "cancel_action":
+                return self._cancel_action(str(arguments.get("token", "")))
+            real_name = self._tool_name_map.get(name)
+            if real_name is not None:
+                return self._invoke_registered_tool(real_name, arguments)
             return f"Unknown tool '{name}'."
         except Exception as exc:
             LOGGER.warning("Tool '%s' failed: %s", name, exc)
@@ -422,7 +528,8 @@ class RealtimeVoiceAgent:
                     session={
                         "type": "realtime",
                         "instructions": (
-                            f"{_language_directive(self.settings.realtime_language)}\n\n"
+                            f"{_language_directive(self.settings.realtime_language)}\n"
+                            f"{_time_directive(self.settings.local_timezone)}\n\n"
                             f"{SYSTEM_INSTRUCTIONS}\n\n{self._camera_catalog_text()}"
                         ),
                         "output_modalities": ["audio"],

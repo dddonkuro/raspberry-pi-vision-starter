@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from dotenv import load_dotenv
@@ -66,6 +67,58 @@ class MonitoringSettings:
     # long-running device doesn't fill up its SD card over weeks/months.
     event_retention_days: int
     alert_retention_days: int
+
+
+@dataclass(frozen=True)
+class AmbientSettings:
+    """The per-track dedup state machine's tunables (AMB-004/005, TDD §8)."""
+
+    min_frames: int
+    conf_threshold: float
+    leave_timeout_s: float
+    suppress_window_s: float
+    vehicle_debounce_s: float
+    person_classes: tuple[str, ...]
+    vehicle_classes: tuple[str, ...]
+    # Unset (None) by default -- stock COCO-trained YOLO has no
+    # "package"/"box" class, so PACKAGE_DELIVERED is inert until this is
+    # set to a class the loaded model actually detects (a fine-tuned
+    # model, or an admittedly rough proxy like "suitcase"). See
+    # ambient/event_processor.py's module docstring.
+    package_class: str | None
+    package_hold_s: float
+    package_correlation_window_s: float
+    event_retention_days: int
+
+
+@dataclass(frozen=True)
+class MemorySettings:
+    """Visual memory persistence/retrieval (MEM-004..007), TDD §10.
+
+    ``vector_enabled`` gates MEM-006 (semantic/fuzzy recall) -- SHOULD, not
+    MUST, and off by default here: the system stays fully functional
+    without it (``vision.search_memory`` still answers count/time/zone/
+    class/track questions via plain SQL, MEM-005), only degrading fuzzy
+    descriptive recall ("the guy in the red jacket") to a best-effort
+    substring match on each observation's caption. See
+    ``memory/retrieval.py``'s module docstring for why turning this on
+    isn't implemented yet -- it's a real, separate scope (an embedding
+    model + sqlite-vec) deliberately deferred rather than half-built.
+    """
+
+    vector_enabled: bool
+    visual_retention_days: int  # MEM-007
+
+
+@dataclass(frozen=True)
+class ProactiveSettings:
+    """AMB-006's notification gate: quiet hours + a hard rate floor, on
+    top of the ambient/proactive.py score threshold."""
+
+    quiet_hours_start: str  # "HH:MM", local time (Settings.local_timezone)
+    quiet_hours_end: str
+    min_interval_s: float
+    score_threshold: float
 
 
 @dataclass(frozen=True)
@@ -141,6 +194,38 @@ class Settings:
 
     # Voice conversation behavior
     mic_sample_rate_cache_path: str
+
+    # IANA timezone name (e.g. "America/New_York") used to tell the
+    # realtime voice model the user's local date/time, so it can resolve
+    # relative phrases ("remind me in 30 minutes", "tomorrow at 5pm") into
+    # the absolute ISO-8601 timestamps reminder/calendar tools require
+    # (DATA-005, REM-001) -- resolution never happens inside a tool itself.
+    local_timezone: str
+
+    # Google Calendar (INT-002). All optional -- if any is unset, calendar
+    # tools simply aren't registered (NFR-003: an unconfigured optional
+    # capability degrades gracefully, it doesn't block startup). Obtain
+    # google_client_id/secret from a Google Cloud OAuth "TVs and Limited
+    # Input devices" client. token_encryption_key must be a Fernet key
+    # (SEC-002) -- generate one with:
+    #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    google_client_id: str | None
+    google_client_secret: str | None
+    token_encryption_key: str | None
+
+    # File/document tools (SEC-007, FILE-001). Comma-separated absolute
+    # paths; empty means file/document tools aren't registered at all
+    # (deny-by-default, not "allow everything"). A relative path crossing
+    # tool boundary is always resolved against the FIRST configured root
+    # for writes/ambiguous new paths -- see files/scoped_fs.py.
+    allowed_file_roots: tuple[str, ...]
+
+    # Ambient event layer (SRS §7). Always active (unlike calendar/email/
+    # files) -- there's no "unconfigured" state, only tunable defaults,
+    # since it runs off the cameras already required for this app to work.
+    ambient: AmbientSettings
+    proactive: ProactiveSettings
+    memory: MemorySettings
 
     @classmethod
     def load(cls) -> "Settings":
@@ -255,7 +340,68 @@ class Settings:
             mic_sample_rate_cache_path=os.getenv(
                 "MIC_SAMPLE_RATE_CACHE_PATH", "artifacts/.mic_sample_rate"
             ),
+            local_timezone=_validated_timezone(os.getenv("LOCAL_TIMEZONE", "UTC")),
+            google_client_id=os.getenv("GOOGLE_CLIENT_ID") or None,
+            google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET") or None,
+            token_encryption_key=os.getenv("TOKEN_ENCRYPTION_KEY") or None,
+            allowed_file_roots=tuple(
+                root.strip()
+                for root in os.getenv("FILE_ALLOWED_ROOTS", "").split(",")
+                if root.strip()
+            ),
+            ambient=_load_ambient_settings(),
+            proactive=_load_proactive_settings(),
+            memory=_load_memory_settings(),
         )
+
+
+def _validated_timezone(name: str) -> str:
+    # NFR-008: fail fast at startup with a readable error rather than
+    # surfacing as a confusing mid-conversation reminder/tool failure.
+    try:
+        ZoneInfo(name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(
+            f"LOCAL_TIMEZONE={name!r} is not a recognized IANA timezone name "
+            "(e.g. 'America/New_York', 'Europe/London', 'UTC')."
+        ) from exc
+    return name
+
+
+def _csv_env(name: str, default: str) -> tuple[str, ...]:
+    return tuple(v.strip() for v in os.getenv(name, default).split(",") if v.strip())
+
+
+def _load_ambient_settings() -> AmbientSettings:
+    return AmbientSettings(
+        min_frames=int(os.getenv("AMBIENT_MIN_FRAMES", "3")),
+        conf_threshold=float(os.getenv("AMBIENT_CONF_THRESHOLD", "0.55")),
+        leave_timeout_s=float(os.getenv("AMBIENT_LEAVE_TIMEOUT_S", "8")),
+        suppress_window_s=float(os.getenv("AMBIENT_SUPPRESS_WINDOW_S", "120")),
+        vehicle_debounce_s=float(os.getenv("AMBIENT_VEHICLE_DEBOUNCE_S", "60")),
+        person_classes=_csv_env("AMBIENT_PERSON_CLASSES", "person"),
+        vehicle_classes=_csv_env("AMBIENT_VEHICLE_CLASSES", "car,truck,bus"),
+        package_class=os.getenv("AMBIENT_PACKAGE_CLASS") or None,
+        package_hold_s=float(os.getenv("AMBIENT_PACKAGE_HOLD_S", "30")),
+        package_correlation_window_s=float(os.getenv("AMBIENT_PACKAGE_CORRELATION_WINDOW_S", "300")),
+        event_retention_days=int(os.getenv("AMBIENT_EVENT_RETENTION_DAYS", "90")),
+    )
+
+
+def _load_proactive_settings() -> ProactiveSettings:
+    return ProactiveSettings(
+        quiet_hours_start=os.getenv("NOTIFY_QUIET_HOURS_START", "22:00"),
+        quiet_hours_end=os.getenv("NOTIFY_QUIET_HOURS_END", "07:00"),
+        min_interval_s=float(os.getenv("NOTIFY_MIN_INTERVAL_S", "600")),
+        score_threshold=float(os.getenv("NOTIFY_SCORE_THRESHOLD", "0.6")),
+    )
+
+
+def _load_memory_settings() -> MemorySettings:
+    return MemorySettings(
+        vector_enabled=os.getenv("MEMORY_VECTOR_ENABLED", "false").lower() in ("1", "true", "yes"),
+        visual_retention_days=int(os.getenv("VISUAL_MEMORY_RETENTION_DAYS", "30")),
+    )
 
 
 def _default_topics() -> tuple[MonitoringTopic, ...]:
